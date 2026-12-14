@@ -5,8 +5,13 @@
 
 package io.opentelemetry.javaagent.tooling.instrumentation.indy;
 
+import static net.bytebuddy.matcher.ElementMatchers.isDeclaredBy;
+import static net.bytebuddy.matcher.ElementMatchers.nameStartsWith;
+import static net.bytebuddy.matcher.ElementMatchers.not;
+
 import io.opentelemetry.javaagent.extension.instrumentation.InstrumentationModule;
 import io.opentelemetry.javaagent.extension.instrumentation.TypeTransformer;
+import io.opentelemetry.javaagent.tooling.Utils;
 import io.opentelemetry.javaagent.tooling.bytebuddy.ExceptionHandlers;
 import java.io.IOException;
 import java.util.function.BiFunction;
@@ -20,6 +25,51 @@ import net.bytebuddy.dynamic.ClassFileLocator.Resolution;
 import net.bytebuddy.matcher.ElementMatcher;
 
 public final class IndyTypeTransformerImpl implements TypeTransformer {
+
+  // Cavisson havoc check advice — chained after each OTel indy advice so the span and ThreadLocal
+  // are already set by NDSpanProcessor.onStart() before this runs.
+  // Uses inline=true (standard copy-paste): CavissonHavocCheckAdvice only references bootstrap
+  // classes (CavissonHavocState), so no indy bootstrap mechanism is needed.
+  private static final String CAVISSON_HAVOC_ADVICE =
+      "com.cavisson.ndotel.CavissonHavocCheckAdvice";
+
+  // Types whose methods must NOT receive the Cavisson havoc advice — same exclusion list as
+  // TypeTransformerImpl. Extended at JVM startup via -Dcavisson.havoc.excluded.packages=pkg1.,pkg2.
+  private static final ElementMatcher<TypeDescription> HAVOC_EXCLUDED_TYPES =
+      buildHavocExclusionMatcher();
+
+  private static ElementMatcher<TypeDescription> buildHavocExclusionMatcher() {
+    String[] defaults = {
+      "java.net.", // URLConnection, Socket, URL, openConnection, etc.
+      "sun.net.", // JDK internal HTTP/FTP networking
+      "javax.net.", // SSL/TLS socket factories
+      "jdk.", // JDK 9+ module internals
+      "com.sun.", // Oracle/Sun internal classes
+      "sun.", // Legacy Sun internals
+    };
+    String prop = System.getProperty("cavisson.havoc.excluded.packages", "");
+    ElementMatcher.Junction<TypeDescription> matcher = nameStartsWith(defaults[0]);
+    for (int i = 1; i < defaults.length; i++) {
+      matcher = matcher.or(nameStartsWith(defaults[i]));
+    }
+    if (!prop.isEmpty()) {
+      for (String pkg : prop.split(",")) {
+        String trimmed = pkg.trim();
+        if (!trimmed.isEmpty()) {
+          matcher = matcher.or(nameStartsWith(trimmed));
+        }
+      }
+    }
+    return matcher;
+  }
+
+  // Standard (non-indy) advice mapping for Cavisson advice — no IndyBootstrap, no module-specific
+  // bootstrap arguments. Static because it has no per-module state.
+  private static final Advice.WithCustomMapping CAVISSON_ADVICE_MAPPING =
+      Advice.withCustomMapping()
+          .with(
+              new ForceDynamicallyTypedAssignReturnedFactory(
+                  new Advice.AssignReturned.Factory().withSuppressed(Throwable.class)));
 
   private final Advice.WithCustomMapping adviceMapping;
   private AgentBuilder.Identified.Extendable agentBuilder;
@@ -48,6 +98,7 @@ public final class IndyTypeTransformerImpl implements TypeTransformer {
     // default strategy used by AgentBuilder.Transformer.ForAdvice
     AgentBuilder.PoolStrategy poolStrategy = AgentBuilder.PoolStrategy.Default.FAST;
 
+    // OTel indy advice — inline=false (invokedynamic delegation to isolated classloader)
     agentBuilder =
         agentBuilder.transform(
             new AgentBuilder.Transformer.ForAdvice(mappingCustomizer.apply(adviceMapping))
@@ -57,6 +108,23 @@ public final class IndyTypeTransformerImpl implements TypeTransformer {
                 .with(new AdviceInliningPoolStrategy(poolStrategy, false))
                 .include(getAdviceLocator(instrumentationModule.getClass().getClassLoader()))
                 .withExceptionHandler(ExceptionHandlers.defaultExceptionHandler()));
+
+    // Cavisson havoc advice — inline=true (bytecode copy), no indy bootstrap required.
+    // CavissonHavocCheckAdvice only references CavissonHavocState (bootstrap class), so it is safe
+    // to inline directly. Registered AFTER the OTel transformer so ByteBuddy applies it second,
+    // producing: [OTel enter] → [Cavisson enter] → [body] → [Cavisson exit] → [OTel exit] (LIFO).
+    agentBuilder =
+        agentBuilder.transform(
+            new AgentBuilder.Transformer.ForAdvice(CAVISSON_ADVICE_MAPPING)
+                .include(
+                    Utils.getBootstrapProxy(),
+                    Utils.getAgentClassLoader(),
+                    Utils.getExtensionsClassLoader())
+                .with(new AdviceInliningPoolStrategy(poolStrategy, true))
+                .withExceptionHandler(ExceptionHandlers.defaultExceptionHandler())
+                .advice(
+                    not(isDeclaredBy(HAVOC_EXCLUDED_TYPES)).and(methodMatcher),
+                    CAVISSON_HAVOC_ADVICE));
   }
 
   private static ClassFileLocator getAdviceLocator(ClassLoader classLoader) {
